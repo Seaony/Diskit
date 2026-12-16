@@ -1,5 +1,7 @@
 # Diskit 发行与更新
 
+> 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → `Seaony/mac-release-hub`），源码推上 `origin/master` 后执行 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=false` 触发（试跑用 `dry_run=true`），不再在主力机本地发版。
+
 ## 版本和依赖
 
 唯一版本来源是 `project.yml` 的 `MARKETING_VERSION` 与 `CURRENT_PROJECT_VERSION`，当前为 0.2.0（2）。每次发行营销版本与构建号都必须递增，不在脚本中另写版本号。

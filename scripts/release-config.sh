@@ -1,4 +1,4 @@
-# 发版配置，由共用脚本 ~/.agents/skills/mac-release/scripts/mac-release 读取，变量说明见同目录的 SKILL.md。
+# 发版配置，由私有发版中心 Seaony/mac-release-hub 的 scripts/mac-release 读取，由 Mac mini Runner 执行。
 APP_NAME=Diskit
 # 源码、安装包和更新源都在 origin（Seaony/Diskit），共用脚本默认就发到 origin
 # 版本号唯一来源是 project.yml，发布时一起提交

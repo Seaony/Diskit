@@ -5,3 +5,4 @@
 - 定范围时排除某种常见用法（协议、平台、入口），要在 PLAN.md 写清排除后用户在最常见场景下会碰到什么；写不出来或后果是“用户插上什么都没有”，就不能排除。
 - 实测从用户最常见的初始状态开始：安卓设备没开 USB 调试、只开文件传输，电脑上装着 Android File Transfer 这类同类软件；不能只在自己调好的环境里测。
 - UI 不使用液态玻璃：应用面板、窗口和弹层使用不透明背景，按钮使用实色填充与细边框，不添加玻璃材质、透底模糊或玻璃高光。保留系统深浅色适配；不要通过修改用户的系统透明度设置实现。
+- 发版已迁移至 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → `Seaony/mac-release-hub`），**不在主力机本地构建、签名或公证**。因 Diskit 发版时会自动更新并提交 `project.yml` 再打标签，源码推上 `origin/master` 后用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=false` 触发（试跑用 `dry_run=true`），随后用 `gh run watch <run_id> --exit-status` 盯到成功并核实线上 Release；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。
