@@ -1,3 +1,4 @@
+import ADB
 import AppKit
 import Core
 import CoreTestSupport
@@ -17,6 +18,8 @@ import UserNotifications
   var status: UNAuthorizationStatus = .denied
   var requests = 0
   var notifications: [UNNotificationRequest] = []
+  var removedNotifications: [String] = []
+  var devices = DiscoveredDeviceSnapshot()
   let notified = TestEvent()
   let presented = TestEvent()
   let didOpen = TestEvent()
@@ -39,7 +42,7 @@ import UserNotifications
       notify: { [self] in
         notifications.append($0)
         notified.signal()
-      })
+      }, removeNotifications: { [self] in removedNotifications += $0 })
     let factory: ((Connection) async throws -> any RemoteFileProvider)?
     if let provider { factory = { _ in provider } } else { factory = nil }
     let dependencies = AppModelDependencies(
@@ -47,7 +50,7 @@ import UserNotifications
       smb: DemoMountService(delay: {}),
       httpTransport: EditorLoginHTTP { _ in throw RemoteError.unsupported },
       updates: UpdateController(isDemo: true), system: system, info: info,
-      providerFactory: factory)
+      providerFactory: factory, devices: { [self] in devices })
     let model = AppModel(options: RuntimeOptions(environment: [:]), dependencies: dependencies)
     model.configureConnections()
     return model
@@ -296,6 +299,131 @@ private struct FailingModelProvider: RemoteFileProvider {
   // 测试环境里没有插着的设备，刷新时等同于拔掉
   model.refreshDevicePrompts()
   #expect(model.declinedDevices.isEmpty)
+}
+
+private let leaf5 = MTPDevice(serial: "1058481e", name: "Leaf5", registryID: 7, locationID: 20)
+
+// 插上没添加的设备只通知一次；拔掉时收回通知，再插上重新通知
+@MainActor @Test func pluggedDeviceIsAnnouncedOnceUntilUnplugged() async throws {
+  let harness = ModelHarness()
+  harness.status = .authorized
+  let model = harness.model()
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  let key = DevicePrompt.key(try #require(model.devicePrompt))
+  #expect(key == ConnectionKind.androidMTP.rawValue + ":1058481e")
+  try await harness.notified.wait()
+  let request = try #require(harness.notifications.first)
+  #expect(request.identifier == DevicePrompt.notificationID(key))
+  #expect(request.content.categoryIdentifier == DevicePrompt.category)
+  #expect(request.content.userInfo[DevicePrompt.keyInfo] as? String == key)
+  model.refreshDevicePrompts()
+  for _ in 0..<50 { await Task.yield() }
+  #expect(harness.notifications.count == 1)
+
+  harness.devices = DiscoveredDeviceSnapshot()
+  model.refreshDevicePrompts()
+  #expect(model.devicePrompt == nil)
+  #expect(harness.removedNotifications == [DevicePrompt.notificationID(key)])
+
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  for _ in 0..<100 where harness.notifications.count < 2 { await Task.yield() }
+  #expect(harness.notifications.count == 2)
+}
+
+// 点“不用了”后这次插着不再问，也不再发通知；拔掉再插上重新问
+@MainActor @Test func declinedDeviceIsAskedAgainAfterReplug() async throws {
+  let harness = ModelHarness()
+  harness.status = .authorized
+  let model = harness.model()
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  let item = try #require(model.devicePrompt)
+  let key = DevicePrompt.key(item)
+  try await harness.notified.wait()
+  model.declineDevicePrompt(item)
+  #expect(model.devicePrompt == nil)
+  #expect(harness.removedNotifications.contains(DevicePrompt.notificationID(key)))
+  model.refreshDevicePrompts()
+  for _ in 0..<50 { await Task.yield() }
+  #expect(model.devicePrompt == nil)
+  #expect(harness.notifications.count == 1)
+
+  harness.devices = DiscoveredDeviceSnapshot()
+  model.refreshDevicePrompts()
+  #expect(model.declinedDevices.isEmpty)
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  #expect(model.devicePrompt?.id == item.id)
+  for _ in 0..<100 where harness.notifications.count < 2 { await Task.yield() }
+  #expect(harness.notifications.count == 2)
+}
+
+// 同意添加：保存成插上自动连接的位置并收回通知；这台还在连接时点别的设备不会同时添加
+@MainActor @Test func acceptingDevicePromptSavesAutoMountLocation() async throws {
+  let harness = ModelHarness()
+  let model = harness.model(provider: EditorLoginProvider())
+  let pixel = MTPDevice(serial: "9ab", name: "Pixel 9", registryID: 8, locationID: 30)
+  harness.devices.mtp = [leaf5, pixel]
+  model.refreshDevicePrompts()
+  let first = try #require(model.discoveredItems.first { $0.title == "Leaf5" })
+  let second = try #require(model.discoveredItems.first { $0.title == "Pixel 9" })
+  let key = DevicePrompt.key(first)
+  model.acceptDevicePrompt(first)
+  #expect(model.mountingPromptDevice == key)
+  #expect(harness.removedNotifications == [DevicePrompt.notificationID(key)])
+  model.acceptDevicePrompt(second)
+  for _ in 0..<200 where model.mountingPromptDevice != nil { await Task.yield() }
+  #expect(model.mountingPromptDevice == nil)
+  #expect(model.devicePromptErrors.isEmpty)
+  #expect(model.connections.connections.count == 1)
+  let saved = try #require(model.connections.connections.first)
+  #expect(saved.kind == .androidMTP)
+  #expect(saved.autoMount)
+  #expect(saved.name == "Leaf5")
+  #expect(saved.params == first.connection?.params)
+  // 保存后不再出现在已发现和提醒里
+  #expect(model.discoveredItems.map(\.title) == ["Pixel 9"])
+  #expect(model.devicePrompt?.title == "Pixel 9")
+}
+
+// 通知上的按钮按设备 key 找设备；已拔掉或已点过“不用了”的不响应
+@MainActor @Test func notificationButtonsActOnPluggedDeviceByKey() async throws {
+  let harness = ModelHarness()
+  let model = harness.model(provider: EditorLoginProvider())
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  let key = DevicePrompt.key(try #require(model.devicePrompt))
+  model.respondToDevicePrompt(key: ConnectionKind.androidMTP.rawValue + ":unplugged", accept: true)
+  #expect(model.mountingPromptDevice == nil)
+  model.respondToDevicePrompt(key: key, accept: false)
+  #expect(model.declinedDevices == [key])
+  model.respondToDevicePrompt(key: key, accept: true)
+  #expect(model.mountingPromptDevice == nil)
+
+  harness.devices = DiscoveredDeviceSnapshot()
+  model.refreshDevicePrompts()
+  harness.devices.mtp = [leaf5]
+  model.refreshDevicePrompts()
+  model.respondToDevicePrompt(key: key, accept: true)
+  #expect(model.mountingPromptDevice == key)
+  for _ in 0..<200 where model.mountingPromptDevice != nil { await Task.yield() }
+  #expect(model.connections.connections.map(\.kind) == [.androidMTP])
+}
+
+// 设备不在、或设备还没报出不同于产品名的型号时，不改位置名
+@MainActor @Test func adoptingModelNameNeedsPluggedDeviceWithModel() throws {
+  let harness = ModelHarness()
+  let model = harness.model()
+  let product = "LAGOON-MTP _SN:1058481E"
+  var connection = Connection(
+    kind: .androidMTP, name: product, params: ["serial": "1058481e", "deviceID": "1058481e"])
+  try model.adoptDeviceModelName(&connection)
+  #expect(connection.name == product)
+  harness.devices.mtp = [MTPDevice(serial: "1058481e", name: product, registryID: 7, locationID: 20)]
+  try model.adoptDeviceModelName(&connection)
+  #expect(connection.name == product)
 }
 
 @MainActor @Test func pendingUploadsNotifyOnlyWhenMoreFilesFail() async throws {

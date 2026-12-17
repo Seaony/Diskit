@@ -15,4 +15,6 @@ import Foundation
   var fileSystemStatePollWait: @MainActor () async throws -> Void = {
     try await Task.sleep(for: .seconds(2))
   }
+  // 为空时用真实的设备发现
+  var devices: (@MainActor () -> DiscoveredDeviceSnapshot)?
 }

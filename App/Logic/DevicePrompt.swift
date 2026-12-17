@@ -19,6 +19,13 @@ enum DevicePrompt {
   }
 
   static func notificationID(_ key: String) -> String { "device-found-" + key }
+
+  // 位置名还是自动填的 USB 产品名、设备报的型号又不同时，返回该改成的型号
+  static func adoptedName(_ connection: Connection, productName: String, model: String) -> String? {
+    guard connection.kind == .androidMTP, connection.name == productName, model != productName
+    else { return nil }
+    return model
+  }
 }
 
 extension AppModel {
@@ -83,11 +90,12 @@ extension AppModel {
   // 保存时试连上了、问到了型号，就把这种自动填的名字改成型号；用户自己起的名字不动
   func adoptDeviceModelName(_ connection: inout Connection) throws {
     guard connection.kind == .androidMTP,
-      let device = try? MTPUSB.select(params: connection.params, devices: mtpDevices),
-      connection.name == device.productName, device.name != device.productName
+      let device = try? MTPUSB.select(params: connection.params, devices: discoveredDevices.mtp),
+      let name = DevicePrompt.adoptedName(
+        connection, productName: device.productName, model: device.name)
     else { return }
-    try connections.setPresentation(id: connection.id, name: device.name, color: connection.color)
-    connection.name = device.name
+    try connections.setPresentation(id: connection.id, name: name, color: connection.color)
+    connection.name = name
   }
 
   // 不添加：这次插着时不再问

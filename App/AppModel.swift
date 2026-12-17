@@ -142,6 +142,13 @@ import UserNotifications
         ? [DiscoveredSMB(id: "demo-smb", name: "Demo NAS", host: "discovered.invalid")] : [])
       : discovery.devices
   }
+  // 「已发现」和设备提醒用的设备；测试经依赖注入替换
+  var discoveredDevices: DiscoveredDeviceSnapshot {
+    dependencies?.devices?()
+      ?? DiscoveredDeviceSnapshot(
+        cameras: cameraUSBDevices, usb: usbDevices, mtp: mtpDevices, wireless: wirelessDevices,
+        smb: smbDevices)
+  }
   let discovery = SMBDiscovery()
   let usbDiscovery = USBDiscovery()
   let mtpDiscovery = MTPDiscovery()

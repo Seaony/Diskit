@@ -92,6 +92,16 @@ public enum MTPUSB {
     }
   }
 
+  // 注册表里的一个 USB 接口；序列号、产品名取自它所属的设备
+  struct InterfaceRecord {
+    let location: UInt32
+    let interface: Interface
+    let vendorID: Int
+    let registryID: UInt64
+    let serial: String
+    let productName: String
+  }
+
   // 遍历所有 USB 接口，按所属设备（locationID）分组后判断
   static func scanDevices() throws -> [MTPDevice] {
     var iterator: io_iterator_t = 0
@@ -101,12 +111,7 @@ public enum MTPUSB {
       throw USBTransport.mappedError(NSError(domain: NSOSStatusErrorDomain, code: Int(status)))
     }
     defer { IOObjectRelease(iterator) }
-    struct Candidate {
-      var mtp: (registryID: UInt64, serial: String, name: String)?
-      var hasADB = false
-    }
-    var groups: [UInt32: Candidate] = [:]
-    var order: [UInt32] = []
+    var records: [InterfaceRecord] = []
     while true {
       let service = IOIteratorNext(iterator)
       if service == 0 { break }
@@ -127,27 +132,42 @@ public enum MTPUSB {
         name: (IORegistryEntryCreateCFProperty(service, "kUSBString" as CFString, kCFAllocatorDefault, 0)?
           .takeRetainedValue() as? String) ?? "")
       let vendorID = number("idVendor")
-      let location = UInt32(truncatingIfNeeded: number("locationID"))
-      let adb = isADB(interface)
-      let mtp = isMTP(interface, vendorID: vendorID)
+      // 只读和安卓有关的接口的其余属性，键盘、U 盘这些直接跳过
+      guard isADB(interface) || isMTP(interface, vendorID: vendorID) else { continue }
+      var registryID: UInt64 = 0
+      IORegistryEntryGetRegistryEntryID(service, &registryID)
+      records.append(
+        InterfaceRecord(
+          location: UInt32(truncatingIfNeeded: number("locationID")), interface: interface,
+          vendorID: vendorID, registryID: registryID, serial: inherited("USB Serial Number") ?? "",
+          productName: inherited("USB Product Name") ?? ""))
+    }
+    return devices(from: records)
+  }
+
+  // 同一位置的接口属于同一台设备：有文件传输接口才算一台，同时有 USB 调试接口就记下 hasADB
+  static func devices(from records: [InterfaceRecord]) -> [MTPDevice] {
+    struct Candidate {
+      var mtp: InterfaceRecord?
+      var hasADB = false
+    }
+    var groups: [UInt32: Candidate] = [:]
+    var order: [UInt32] = []
+    for record in records {
+      let adb = isADB(record.interface)
+      let mtp = isMTP(record.interface, vendorID: record.vendorID)
       guard adb || mtp else { continue }
-      if groups[location] == nil { order.append(location) }
-      var candidate = groups[location] ?? Candidate()
+      if groups[record.location] == nil { order.append(record.location) }
+      var candidate = groups[record.location] ?? Candidate()
       if adb { candidate.hasADB = true }
-      if mtp, candidate.mtp == nil {
-        var registryID: UInt64 = 0
-        IORegistryEntryGetRegistryEntryID(service, &registryID)
-        let serial = inherited("USB Serial Number") ?? ""
-        let name = inherited("USB Product Name") ?? ""
-        candidate.mtp = (registryID, serial, name.isEmpty ? "Android" : name)
-      }
-      groups[location] = candidate
+      if mtp, candidate.mtp == nil { candidate.mtp = record }
+      groups[record.location] = candidate
     }
     return order.compactMap { location in
       guard let candidate = groups[location], let mtp = candidate.mtp else { return nil }
       return MTPDevice(
-        serial: mtp.serial, name: mtp.name, registryID: mtp.registryID, locationID: location,
-        hasADB: candidate.hasADB)
+        serial: mtp.serial, name: mtp.productName.isEmpty ? "Android" : mtp.productName,
+        registryID: mtp.registryID, locationID: location, hasADB: candidate.hasADB)
     }
   }
 

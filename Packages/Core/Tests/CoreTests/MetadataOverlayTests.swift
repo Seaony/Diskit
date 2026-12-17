@@ -84,6 +84,46 @@ private func metadataErrno(_ operation: () async throws -> Void) async -> Int? {
   #expect(try fixture.store.listXattrs(of: path).isEmpty)
 }
 
+// Finder 替换元数据时按 rename(2) 的规矩报错：失败的移动不能动到任何一边；替换成功后目标的旧属性丢掉、源的属性跟过去
+@Test func metadataOverlayMoveFollowsRenameConflictRules() throws {
+  let fixture = MetadataFixture()
+  defer { fixture.clean() }
+  let store = fixture.store
+  let trash = try RemotePath("/.Trashes")
+  let file = try trash.appending("file")
+  let other = try trash.appending("other")
+  let folder = try trash.appending("folder")
+  let empty = try trash.appending("empty")
+  let full = try trash.appending("full")
+  let tag = Data("com.apple.metadata:_kMDItemUserTags".utf8)
+  _ = try store.makeDirectory(trash)
+  for path in [file, other] { _ = try store.createFile(path) }
+  for path in [folder, empty, full] { _ = try store.makeDirectory(path) }
+  _ = try store.createFile(try full.appending("child"))
+  _ = try store.write(file, offset: 0, data: Data("new".utf8))
+  _ = try store.write(other, offset: 0, data: Data("old".utf8))
+  try store.setXattr(named: tag, to: Data("source".utf8), on: file, policy: .set)
+  try store.setXattr(named: tag, to: Data("target".utf8), on: other, policy: .set)
+
+  #expect(metadataErrno { try store.move(file, to: other) } == Int(EEXIST))
+  #expect(metadataErrno { try store.move(file, to: folder, replacing: true) } == Int(EISDIR))
+  #expect(metadataErrno { try store.move(folder, to: other, replacing: true) } == Int(ENOTDIR))
+  #expect(metadataErrno { try store.move(folder, to: full, replacing: true) } == Int(ENOTEMPTY))
+  #expect(metadataErrno { try store.move(trash, to: try folder.appending("inside")) } == Int(EINVAL))
+  #expect(metadataErrno { try store.remove(full, recursive: false) } == Int(ENOTEMPTY))
+  #expect(try store.read(other, offset: 0, length: 9) == Data("old".utf8))
+  #expect(try store.getXattr(named: tag, of: file) == Data("source".utf8))
+  #expect(try store.getXattr(named: tag, of: other) == Data("target".utf8))
+
+  try store.move(file, to: other, replacing: true)
+  #expect(try store.read(other, offset: 0, length: 9) == Data("new".utf8))
+  #expect(try store.getXattr(named: tag, of: other) == Data("source".utf8))
+  #expect(metadataErrno { _ = try store.stat(file) } == Int(ENOENT))
+  #expect(try store.listXattrs(of: file).isEmpty)
+  try store.move(folder, to: empty, replacing: true)
+  #expect(try store.list(trash).map(\.name) == ["empty", "full", "other"])
+}
+
 @Test(arguments: metadataNames)
 func metadataOverlayReservedFilesAndSubtreesPersistTheirContents(name: String) throws {
   let fixture = MetadataFixture()

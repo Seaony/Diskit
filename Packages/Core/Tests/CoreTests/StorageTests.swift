@@ -32,6 +32,35 @@ import Testing
   try store.delete(key)
 }
 
+// 真的读写登录钥匙串（PLAN M0 验收第 4 条）。service 带随机后缀，只碰自己建的条目，结束时清掉
+@Test func loginKeychainLifecycle() throws {
+  let store = LoginKeychainStore(service: "com.seaony.Diskit.tests." + UUID().uuidString)
+  let other = LoginKeychainStore(service: "com.seaony.Diskit.tests." + UUID().uuidString)
+  let keys = ["b.password", "a.cookie"]
+  defer {
+    for key in keys {
+      try? store.delete(key)
+      try? other.delete(key)
+    }
+  }
+  #expect(try store.read(keys[0]) == nil)
+  #expect(try store.keys().isEmpty)
+  try store.write(Data("first".utf8), for: keys[0])
+  #expect(try store.read(keys[0]) == Data("first".utf8))
+  try store.write(Data("second".utf8), for: keys[0])
+  #expect(try store.read(keys[0]) == Data("second".utf8))
+  try store.write(Data("cookie".utf8), for: keys[1])
+  try other.write(Data("other".utf8), for: keys[0])
+  // 迁移靠 keys() 找出要搬的旧条目：只列本 service 的，按名字排好
+  #expect(try store.keys() == ["a.cookie", "b.password"])
+  #expect(try other.read(keys[0]) == Data("other".utf8))
+  try store.delete(keys[0])
+  #expect(try store.read(keys[0]) == nil)
+  try store.delete(keys[0])
+  #expect(try store.keys() == ["a.cookie"])
+  #expect(try other.read(keys[0]) == Data("other".utf8))
+}
+
 @Test func clearingCacheCannotReachConnectionTestContents() throws {
   let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: home) }

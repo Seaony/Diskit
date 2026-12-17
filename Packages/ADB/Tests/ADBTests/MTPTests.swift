@@ -14,6 +14,8 @@ actor FakeMTPDevice: MTPChannel {
     var isDirectory: Bool
     var data: Data
     var modified = "20251126T093000"
+    // 设备声称的大小；超过 4 GB 时 ObjectInfo 只写 0xFFFFFFFF，要单独问
+    var reportedSize: UInt64?
   }
   nonisolated let packetSize = 512
   var storages: [UInt32: String]
@@ -32,12 +34,31 @@ actor FakeMTPDevice: MTPChannel {
   private var outgoing: [Data] = []
   private var pendingCommand: (code: UInt16, transaction: UInt32, params: [UInt32])?
   private var pendingSendObject: (handle: UInt32, size: Int)?
+  // 出现在列表里、但一问详情就说不存在的句柄（列的过程中被删掉）
+  var ghosts: [UInt32] = []
+  // SendObject 收完数据后回这个响应码，不保存内容
+  var sendObjectFailure: UInt16?
 
   init(storages: [UInt32: String] = [0x10001: "内部共享存储空间"]) { self.storages = storages }
 
   func setOperations(_ value: Set<UInt16>) { operations = value }
   func setSendsZLP(_ value: Bool) { sendsZLP = value }
   func setStorages(_ value: [UInt32: String]) { storages = value }
+  func setReportedSize(_ handle: UInt32, _ size: UInt64) { objects[handle]?.reportedSize = size }
+  func addGhost(_ handle: UInt32) { ghosts.append(handle) }
+  func failSendObject(with code: UInt16) { sendObjectFailure = code }
+  // 在设备下一次回话之前先塞一个容器，模拟早先事务的残留或设备出错
+  func queueContainer(
+    type: UInt16, code: UInt16, transaction: UInt32, payload: Data = Data(), length: UInt32? = nil
+  ) {
+    var container = Data()
+    container.appendMTP(length ?? UInt32(12 + payload.count))
+    container.appendMTP(type)
+    container.appendMTP(code)
+    container.appendMTP(transaction)
+    container.append(payload)
+    outgoing.append(container)
+  }
   // 模拟设备睡眠、锁屏：接下来这么多次写入都不收，写入超时
   var ignoredWrites = 0
   func ignoreWrites(_ count: Int) { ignoredWrites = count }
@@ -127,10 +148,14 @@ actor FakeMTPDevice: MTPChannel {
     }
   }
 
-  private func respond(_ code: UInt16, _ transaction: UInt32, _ params: [UInt32] = [], data: Data? = nil, operation: UInt16 = 0) {
+  private func respond(
+    _ code: UInt16, _ transaction: UInt32, _ params: [UInt32] = [], data: Data? = nil,
+    operation: UInt16 = 0, unknownLength: Bool = false
+  ) {
     if let data {
       var container = Data()
-      container.appendMTP(UInt32(12 + data.count))
+      // 超过 4 GB 的对象长度写 0xFFFFFFFF，靠短包或零长度包表示结束
+      container.appendMTP(unknownLength ? UInt32.max : UInt32(12 + data.count))
       container.appendMTP(UInt16(2))
       container.appendMTP(operation)
       container.appendMTP(transaction)
@@ -199,7 +224,7 @@ actor FakeMTPDevice: MTPChannel {
     case 0x1007:
       let parent = params[2] == 0xFFFF_FFFF ? 0 : params[2]
       let handles = objects.filter { $0.value.storage == params[0] && $0.value.parent == parent }
-        .keys.sorted()
+        .keys.sorted() + (parent == 0 ? ghosts : [])
       var list = Data()
       list.appendMTP(UInt32(handles.count))
       for handle in handles { list.appendMTP(handle) }
@@ -210,7 +235,8 @@ actor FakeMTPDevice: MTPChannel {
       info.appendMTP(object.storage)
       info.appendMTP(object.isDirectory ? UInt16(0x3001) : UInt16(0x3000))
       info.appendMTP(UInt16(0))
-      info.appendMTP(UInt32(object.data.count))
+      let size = object.reportedSize ?? UInt64(object.data.count)
+      info.appendMTP(size >= UInt64(UInt32.max) ? UInt32.max : UInt32(size))
       info.appendMTP(UInt16(0))
       for _ in 0..<6 { info.appendMTP(UInt32(0)) }
       info.appendMTP(object.parent)
@@ -224,7 +250,15 @@ actor FakeMTPDevice: MTPChannel {
       respond(0x2001, tid, data: info, operation: code)
     case 0x1009:
       guard let object = objects[params[0]] else { return respond(0x2009, tid) }
-      respond(0x2001, tid, data: object.data, operation: code)
+      respond(
+        0x2001, tid, data: object.data, operation: code,
+        unknownLength: (object.reportedSize ?? 0) >= UInt64(UInt32.max))
+    case 0x9803:
+      guard let object = objects[params[0]] else { return respond(0x2009, tid) }
+      guard params[1] == 0xDC04 else { return respond(0xA801, tid) }
+      var value = Data()
+      value.appendMTP(object.reportedSize ?? UInt64(object.data.count))
+      respond(0x2001, tid, data: value, operation: code)
     case 0x101B, 0x95C1:
       guard let object = objects[params[0]] else { return respond(0x2009, tid) }
       let offset = code == 0x95C1 ? Int(params[1]) | Int(params[2]) << 32 : Int(params[1])
@@ -270,6 +304,7 @@ actor FakeMTPDevice: MTPChannel {
     case 0x100D:
       guard let pending = pendingSendObject else { return respond(0x2015, tid) }
       pendingSendObject = nil
+      if let sendObjectFailure { return respond(sendObjectFailure, tid) }
       objects[pending.handle]?.data = data ?? Data()
       respond(0x2001, tid)
     case 0x9804:
@@ -630,4 +665,179 @@ private func localFile(_ data: Data) throws -> URL {
   try await mtp.write(path("/x.txt"), from: file)
   #expect(await device.child("x.txt")?.modified == MTPDataset.dateString(date))
   #expect(try await mtp.stat(path("/x.txt")).modified == date)
+}
+
+// MARK: 会话层的容器处理
+
+// 早先被取消的事务留下的响应：丢掉，接着等本事务的结果
+@Test func mtpSessionSkipsLeftoverResponseFromEarlierTransaction() async throws {
+  let device = FakeMTPDevice()
+  var params = Data()
+  params.appendMTP(UInt32(7))
+  params.appendMTP(UInt32(8))
+  await device.queueContainer(type: 3, code: 0x201F, transaction: 41, payload: params)
+  let session = MTPSession(channel: device)
+  #expect(try await session.deviceInfo(commandTimeout: 1).model == "Leaf5")
+  #expect(await !session.broken)
+  #expect(await device.cancels == 0)
+}
+
+// 事务号对不上又不是短响应：说明收发已经错位，这条会话作废
+@Test func mtpSessionRejectsDataFromAnotherTransaction() async throws {
+  let device = FakeMTPDevice()
+  await device.queueContainer(type: 2, code: 0x1009, transaction: 41, payload: Data(count: 100))
+  let session = MTPSession(channel: device)
+  await #expect(throws: RemoteError.malformed(LF("设备返回的事务号 %@ 和当前事务 %@ 对不上", "41", "0"))) {
+    try await session.deviceInfo(commandTimeout: 1)
+  }
+  #expect(await session.broken)
+  // 命令已经发出去了，要让设备放弃这个事务
+  #expect(await device.cancels == 1)
+  await #expect(throws: RemoteError.notConnected) { try await session.deviceInfo(commandTimeout: 1) }
+}
+
+@Test func mtpSessionRejectsUnknownContainerType() async throws {
+  let device = FakeMTPDevice()
+  await device.queueContainer(type: 4, code: 0x4002, transaction: 0)
+  let session = MTPSession(channel: device)
+  await #expect(
+    throws: RemoteError.malformed(LF("设备在 %@ 中返回了未知的 MTP 容器类型 %@", "GetDeviceInfo", "4"))
+  ) { try await session.deviceInfo(commandTimeout: 1) }
+  #expect(await session.broken)
+}
+
+@Test func mtpSessionRejectsContainerShorterThanHeader() async throws {
+  let device = FakeMTPDevice()
+  await device.queueContainer(type: 3, code: 0x2001, transaction: 0, length: 8)
+  let session = MTPSession(channel: device)
+  await #expect(throws: RemoteError.malformed(LF("设备返回的 MTP 容器长度不对：%@", "8"))) {
+    try await session.deviceInfo(commandTimeout: 1)
+  }
+  #expect(await session.broken)
+}
+
+// 超过 4 GB 的对象 GetObject 的长度写 0xFFFFFFFF：读到短包（或零长度包）为止，后面的响应照常收到。
+// 500 和 40948 字节加 12 字节头正好是包长整数倍，设备补零长度包；40000 字节要分几次 USB 传输
+@Test(arguments: [(3000, false), (40_000, false), (500, true), (40_948, true)])
+func mtpReadsObjectOfUnknownLengthUntilShortPacket(size: Int, zlp: Bool) async throws {
+  let device = FakeMTPDevice()
+  // 只支持 32 位分段读：4 GB 以上的文件整个用 GetObject 读
+  await device.setOperations([0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1007, 0x1008, 0x1009, 0x101B, 0x9803])
+  await device.setSendsZLP(zlp)
+  let content = Data((0..<size).map { UInt8($0 % 241) })
+  let handle = await device.add("movie.mp4", data: content)
+  await device.setReportedSize(handle, 5_000_000_000)
+  let mtp = provider(device)
+  try await mtp.connect()
+  #expect(try await collect(mtp.read(path("/movie.mp4"), range: nil)) == content)
+  // 真的走了 GetObject 整个读，没有用只能寻址 4 GB 的 32 位分段读
+  let operations = await device.log
+  #expect(operations.contains(0x1009))
+  #expect(!operations.contains(0x101B))
+  // 会话没有错位，接着能用
+  #expect(try await mtp.list(path("/")).map(\.name) == ["movie.mp4"])
+}
+
+// MARK: Provider
+
+@Test func mtpDisconnectClosesTheSessionOnce() async throws {
+  let device = FakeMTPDevice()
+  let mtp = provider(device)
+  try await mtp.connect()
+  await mtp.disconnect()
+  #expect(await device.log.last == 0x1003)
+  #expect(await !device.sessionOpen)
+  await mtp.disconnect()
+  #expect(await device.log.filter { $0 == 0x1003 }.count == 1)
+  await #expect(throws: RemoteError.notConnected) { try await mtp.list(path("/")) }
+  // 推出后再挂载能重新打开会话
+  try await mtp.connect()
+  #expect(try await mtp.list(path("/")).isEmpty)
+}
+
+// 设备那边的会话已经没了：断开时不再对它发 CloseSession
+@Test func mtpDisconnectAfterLostSessionSendsNothing() async throws {
+  let device = FakeMTPDevice()
+  let mtp = provider(device)
+  try await mtp.connect()
+  await device.closeSessionOnDevice()
+  await #expect(throws: RemoteError.self) { try await mtp.list(path("/")) }
+  let before = await device.log.count
+  await mtp.disconnect()
+  #expect(await device.log.count == before)
+}
+
+// 超过 4 GB 的文件 ObjectInfo 里只写 0xFFFFFFFF，真实大小要用 GetObjectPropValue 问
+@Test func mtpAsksRealSizeOfFilesOverFourGigabytes() async throws {
+  let device = FakeMTPDevice()
+  let movie = await device.add("movie.mp4", data: Data("x".utf8))
+  await device.setReportedSize(movie, 5_000_000_000)
+  await device.add("small.txt", data: Data("hello".utf8))
+  let mtp = provider(device)
+  try await mtp.connect()
+  let items = try await mtp.list(path("/"))
+  #expect(items.first { $0.name == "movie.mp4" }?.size == 5_000_000_000)
+  #expect(items.first { $0.name == "small.txt" }?.size == 5)
+  #expect(await device.log.filter { $0 == 0x9803 }.count == 1)
+  // 再次核对时 ObjectInfo 仍是 0xFFFFFFFF，不能把大小改回 4 GB
+  #expect(try await mtp.stat(path("/movie.mp4")).size == 5_000_000_000)
+}
+
+// 只支持 32 位分段读的设备读不到 4 GB 以后的部分，明确报不支持
+@Test func mtpRangeReadBeyondFourGigabytesNeedsPartialObject64() async throws {
+  let device = FakeMTPDevice()
+  await device.setOperations([0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1007, 0x1008, 0x1009, 0x101B, 0x9803])
+  let movie = await device.add("movie.mp4", data: Data("x".utf8))
+  await device.setReportedSize(movie, 5_000_000_000)
+  let mtp = provider(device)
+  try await mtp.connect()
+  await #expect(throws: RemoteError.unsupported) {
+    try await mtp.read(path("/movie.mp4"), range: 4_294_967_300..<4_294_967_310)
+  }
+}
+
+// 存储名里不能有 /，重名的加序号，没名字的按顺序叫“存储 N”，没插卡的槽位不显示
+@Test func mtpGivesEachStorageAUniqueFolderName() async throws {
+  let device = FakeMTPDevice(storages: [
+    0x10001: "Card/A", 0x20001: "Card/A", 0x30001: "", 0x40000: "空槽",
+  ])
+  let mtp = provider(device)
+  try await mtp.connect()
+  #expect(
+    Set(try await mtp.list(path("/")).map(\.name)) == ["Card-A", "Card-A 2", LF("存储 %@", "3")])
+  await device.add("DCIM", storage: 0x20001)
+  #expect(try await mtp.list(path("/Card-A 2")).map(\.name) == ["DCIM"])
+}
+
+// SendObject 被设备拒绝：把 SendObjectInfo 已经建出来的空文件删掉，不留半截
+@Test func mtpRemovesPartlyCreatedFileWhenUploadFails() async throws {
+  let device = FakeMTPDevice()
+  await device.failSendObject(with: 0x200C)
+  let mtp = provider(device)
+  try await mtp.connect()
+  do {
+    try await mtp.write(path("/big.bin"), from: localFile(Data(repeating: 1, count: 4096)))
+    Issue.record("上传应该失败")
+  } catch let error as RemoteError {
+    #expect(error.errno == ENOSPC)
+  }
+  #expect(await device.names().isEmpty)
+  #expect(await device.log.suffix(1) == [0x100B])
+  #expect(try await mtp.list(path("/")).isEmpty)
+}
+
+// 列目录时有对象被删掉，或名字 Finder 表示不了：跳过它们，其余照常列出
+@Test func mtpSkipsObjectsThatVanishOrCannotBeShown() async throws {
+  let device = FakeMTPDevice()
+  await device.add("ok.txt", data: Data("a".utf8))
+  for name in ["a/b", ".", "..", ""] { await device.add(name, data: Data("x".utf8)) }
+  await device.add("dup.txt", data: Data("1".utf8))
+  await device.add("dup.txt", data: Data("22".utf8))
+  await device.addGhost(999)
+  let mtp = provider(device)
+  try await mtp.connect()
+  let items = try await mtp.list(path("/"))
+  #expect(items.map(\.name).sorted() == ["dup.txt", "ok.txt"])
+  // 同名的只保留第一个（句柄小的）
+  #expect(items.first { $0.name == "dup.txt" }?.size == 1)
 }

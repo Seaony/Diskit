@@ -23,6 +23,19 @@ import Testing
   }
 }
 
+// USB 传输按总时限分几次读写，每次只给剩下的时间；到点（含正好到点）报超时，不能给 0 秒让底层无限等
+@Test func remoteTimeoutRemainingCountsDownToTimeout() throws {
+  #expect(
+    [RemoteTimeout.deviceRequest, RemoteTimeout.cloudRequest, RemoteTimeout.transferIdle]
+      == [15, 30, 60])
+  let left = try RemoteTimeout.remaining(until: .now + .seconds(5))
+  #expect(left > 4 && left <= 5)
+  #expect(try RemoteTimeout.remaining(until: .now + .milliseconds(1500)) < 2)
+  for deadline in [ContinuousClock.now, .now - .seconds(1)] {
+    #expect(throws: RemoteError.posix(ETIMEDOUT)) { try RemoteTimeout.remaining(until: deadline) }
+  }
+}
+
 private struct ExistenceProvider: RemoteFileProvider {
   let failure: RemoteError?
   var capabilities: ProviderCapabilities {

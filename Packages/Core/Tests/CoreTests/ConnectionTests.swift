@@ -162,6 +162,26 @@ private func sample(_ name: String = "Windows") -> Connection {
   #expect(!String(decoding: raw, as: UTF8.self).contains("secret"))
 }
 
+// 面板里用键盘上下挪位置：挪动后顺序和 order 一起存盘；挪出两头或找不到的位置原样不动
+@Test @MainActor func keyboardMoveReordersAndPersistsWithinBounds() throws {
+  let f = Fixture()
+  defer { f.clean() }
+  let (a, b, c) = (sample("A"), sample("B"), sample("C"))
+  try ConnectionRepository(location: f.location).save([a, b, c])
+  let manager = f.manager()
+  try manager.move(c.id, offset: -1)
+  #expect(manager.connections.map(\.name) == ["A", "C", "B"])
+  try manager.move(a.id, offset: 2)
+  #expect(manager.connections.map(\.name) == ["C", "B", "A"])
+  try manager.move(c.id, offset: -1)
+  try manager.move(a.id, offset: 1)
+  try manager.move(UUID(), offset: 1)
+  #expect(manager.connections.map(\.name) == ["C", "B", "A"])
+  let restarted = f.manager()
+  #expect(restarted.connections.map(\.name) == ["C", "B", "A"])
+  #expect(restarted.connections.map(\.order) == [0, 1, 2])
+}
+
 @Test @MainActor func removalUnmountsAndDeletesSecretsAndCache() async throws {
   let f = Fixture()
   defer { f.clean() }
@@ -345,12 +365,22 @@ private func sample(_ name: String = "Windows") -> Connection {
   #expect(try manager.savedPassword(a) == "pass")
 }
 
-@Test @MainActor func androidSaveTestsWithoutMountingAndToggleUsesMountService() async throws {
+@Test(arguments: [ConnectionKind.androidUSB, .androidMTP])
+@MainActor func androidSaveTestsWithoutMountingAndToggleUsesMountService(kind: ConnectionKind)
+  async throws
+{
   let f = Fixture()
   defer { f.clean() }
   let manager = f.manager()
-  let connection = Connection(kind: .androidUSB, name: "手机", params: ["serial": "serial"])
-  manager.usbDevicesChanged(serials: ["serial"])
+  let connection = Connection(kind: kind, name: "手机", params: ["serial": "serial"])
+  func update(_ ids: Set<String>) {
+    if kind == .androidMTP {
+      manager.mtpDevicesChanged(serials: ids)
+    } else {
+      manager.usbDevicesChanged(serials: ids)
+    }
+  }
+  update(["serial"])
   var tests = 0
   manager.testRemote = { _ in
     tests += 1
@@ -359,11 +389,11 @@ private func sample(_ name: String = "Windows") -> Connection {
   try await manager.save(connection, password: "")
   #expect(manager.states[connection.id] == .tested(SpaceInfo(total: 100, used: 20)))
   #expect(f.smb.calls.isEmpty)
-  f.smb.onMount = { _ in manager.usbDevicesChanged(serials: []) }
+  f.smb.onMount = { _ in update([]) }
   f.smb.mountFailure = RemoteError.notConnected
   await manager.toggle(connection)
   #expect(manager.states[connection.id] == .disconnected)
-  manager.usbDevicesChanged(serials: ["serial"])
+  update(["serial"])
   f.smb.onMount = nil
   f.smb.mountFailure = nil
   await manager.toggle(connection)
@@ -1020,7 +1050,7 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
   #expect(notices == 1)
 }
 
-@Test(arguments: [ConnectionKind.androidUSB, .androidWiFi, .cameraUSB], [false, true])
+@Test(arguments: [ConnectionKind.androidUSB, .androidWiFi, .androidMTP, .cameraUSB], [false, true])
 @MainActor func testedOrConnectingDeviceDisconnectNotifiesOnce(
   kind: ConnectionKind, connecting: Bool
 ) async throws {
@@ -1036,6 +1066,7 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
     switch kind {
     case .androidUSB: manager.usbDevicesChanged(serials: ids)
     case .androidWiFi: manager.wirelessGUIDsChanged(ids)
+    case .androidMTP: manager.mtpDevicesChanged(serials: ids)
     default: manager.cameraUSBDevicesChanged(serials: ids)
     }
   }
@@ -1211,7 +1242,7 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
   #expect(f.smb.calls.isEmpty)
 }
 
-@Test(arguments: [ConnectionKind.androidUSB, .cameraUSB])
+@Test(arguments: [ConnectionKind.androidUSB, .androidMTP, .cameraUSB])
 @MainActor func devicePresenceUsesSavedIdentityInsteadOfDuplicateSerial(kind: ConnectionKind)
   async throws
 {
@@ -1228,6 +1259,7 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
   func update(_ identities: Set<String>) {
     switch kind {
     case .androidUSB: manager.usbDevicesChanged(serials: identities)
+    case .androidMTP: manager.mtpDevicesChanged(serials: identities)
     default: manager.cameraUSBDevicesChanged(serials: identities)
     }
   }
@@ -1313,23 +1345,31 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
 }
 
 // 设了自动挂载的设备：启动时已插着、拔掉后再插上都要通知外面去连接；没设的不管，一直插着不重复通知
-@Test @MainActor func autoMountDeviceIsReportedWhenItComesBack() async throws {
+@Test(arguments: [ConnectionKind.androidUSB, .androidMTP, .cameraUSB])
+@MainActor func autoMountDeviceIsReportedWhenItComesBack(kind: ConnectionKind) async throws {
   let f = Fixture()
   defer { f.clean() }
   let manager = f.manager()
   manager.testRemote = { _ in SpaceInfo(total: 100, used: 20) }
-  let auto = Connection(kind: .androidUSB, name: "手机", autoMount: true, params: ["serial": "a", "deviceID": "a"])
-  let manual = Connection(kind: .androidUSB, name: "备用机", params: ["serial": "b", "deviceID": "b"])
+  let auto = Connection(kind: kind, name: "手机", autoMount: true, params: ["serial": "a", "deviceID": "a"])
+  let manual = Connection(kind: kind, name: "备用机", params: ["serial": "b", "deviceID": "b"])
   try await manager.save(auto, password: "")
   try await manager.save(manual, password: "")
+  func update(_ ids: Set<String>) {
+    switch kind {
+    case .androidUSB: manager.usbDevicesChanged(serials: ids)
+    case .androidMTP: manager.mtpDevicesChanged(serials: ids)
+    default: manager.cameraUSBDevicesChanged(serials: ids)
+    }
+  }
   var returned: [String] = []
   manager.deviceReturned = { returned.append($0.name) }
-  manager.usbDevicesChanged(serials: ["a", "b"])
+  update(["a", "b"])
   #expect(returned == ["手机"])
-  manager.usbDevicesChanged(serials: ["a", "b"])
+  update(["a", "b"])
   #expect(returned == ["手机"])
-  manager.usbDevicesChanged(serials: ["b"])
-  manager.usbDevicesChanged(serials: ["a", "b"])
+  update(["b"])
+  update(["a", "b"])
   #expect(returned == ["手机", "手机"])
 }
 
@@ -1391,17 +1431,24 @@ private struct ExplicitLoginFailure: LoginRequiredFailure {
   let usb = Connection(kind: .androidUSB, autoMount: true, params: ["deviceID": "usb"])
   let wifi = Connection(kind: .androidWiFi, autoMount: true, params: ["guid": "wifi"])
   let camera = Connection(kind: .cameraUSB, autoMount: true, params: ["serial": "camera"])
+  let mtp = Connection(kind: .androidMTP, autoMount: true, params: ["serial": "leaf", "deviceID": "leaf"])
   let manual = Connection(kind: .androidUSB, autoMount: false, params: ["deviceID": "usb"])
   let absent = Connection(kind: .androidUSB, autoMount: true, params: ["deviceID": "absent"])
   let cloud = Connection(kind: .quark, autoMount: true)
   let system = Connection(kind: .smb, autoMount: true)
-  try ConnectionRepository(location: f.location).save([usb, wifi, camera, manual, absent, cloud, system])
+  try ConnectionRepository(location: f.location).save(
+    [usb, wifi, camera, mtp, manual, absent, cloud, system])
   let manager = f.manager()
   #expect(manager.availableAutoMountDevices.isEmpty)
+  // 同一台手机关了 USB 调试、只开文件传输时报的是 MTP：按 USB 调试保存的位置不能算插着
+  manager.mtpDevicesChanged(serials: ["leaf", "usb"])
+  #expect(manager.availableAutoMountDevices.map(\.id) == [mtp.id])
   manager.usbDevicesChanged(serials: ["usb"])
   manager.wirelessGUIDsChanged(["wifi"])
   manager.cameraUSBDevicesChanged(serials: ["camera"])
-  #expect(Set(manager.availableAutoMountDevices.map(\.id)) == Set([usb.id, wifi.id, camera.id]))
+  #expect(
+    Set(manager.availableAutoMountDevices.map(\.id)) == Set([usb.id, wifi.id, camera.id, mtp.id]))
   manager.usbDevicesChanged(serials: [])
+  manager.mtpDevicesChanged(serials: [])
   #expect(Set(manager.availableAutoMountDevices.map(\.id)) == Set([wifi.id, camera.id]))
 }
