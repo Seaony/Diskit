@@ -16,10 +16,10 @@ echo '命令行工具：arm64 + x86_64，签名有效'
 if [[ -n "$feed" ]]; then
   [[ -x "$tools/sign_update" ]] || { echo '缺少 Sparkle 验签工具' >&2; exit 1; }
   account="${SPARKLE_ACCOUNT:-com.seaony.Moni}"
-  public_key="$("$tools/generate_keys" --account "$account" -p)"
   expected_key="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")"
-  [[ "$public_key" == "$expected_key" ]] || { echo '验签账户公钥与应用不一致' >&2; exit 1; }
-  "$tools/sign_update" --account "$account" --verify "$feed"
+  # 发版 Runner 的会话里 Sparkle 工具直接读钥匙串会报 -25308：用 security 取出私钥经管道喂给它，和共用发版脚本一样
+  sparkle_key() { security find-generic-password -a "$account" -s https://sparkle-project.org -w; }
+  sparkle_key | "$tools/sign_update" --ed-key-file - --verify "$feed"
   signature="$(python3 - "$feed" <<'PY'
 import sys, xml.etree.ElementTree as E
 root=E.parse(sys.argv[1]).getroot()
@@ -28,6 +28,8 @@ if len(items)!=1: raise SystemExit('发布验收需要恰好一个版本')
 print(items[0].find('enclosure').attrib['{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature'])
 PY
 )"
-  "$tools/sign_update" --account "$account" --verify "$archive" "$signature"
+  sparkle_key | "$tools/sign_update" --ed-key-file - --verify "$archive" "$signature"
+  # 再用 App 里写的公钥验一次：签名密钥和 App 公钥对不上（用户装不上更新）会在这里失败
+  xcrun swift "$root/scripts/verify-sparkle-signature.swift" "$expected_key" "$signature" "$archive"
 fi
 python3 "$root/scripts/validate-release.py" "$app" "$feed" "$archive"

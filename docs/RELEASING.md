@@ -30,7 +30,7 @@ Sparkle 固定为 2.10.1。`Dependencies/Package.resolved` 是生成工程的锁
 
 加 `--dry-run` 完整打包、公证和验证，输出到 `build/releases/v版本号/`，不提交、不推送、不发布。撤回一次发布：`gh release delete v版本号 --repo Seaony/Diskit --yes --cleanup-tag`，再 `git push origin :refs/tags/v版本号`。
 
-Sparkle 签名账户默认 `com.seaony.Moni`，可在 `scripts/release-config.sh` 里用 `SPARKLE_ACCOUNT` 指定现有账户。脚本不导出、不打印私钥、不自动生成替代密钥；没有匹配密钥时失败。验签先确认账户公钥与应用公钥相同，再使用官方 `sign_update --verify` 分别验证 feed 与压缩包，验签成功后才解压检查应用。只存在 `edSignature` 字段不能算验证通过。
+Sparkle 签名账户默认 `com.seaony.Moni`，可在 `scripts/release-config.sh` 里用 `SPARKLE_ACCOUNT` 指定现有账户。脚本不导出、不打印私钥、不自动生成替代密钥；没有匹配密钥时失败。验签先用官方 `sign_update --verify` 分别验证 feed 与压缩包（私钥由 `security` 取出经管道传入：发版 Runner 的会话里 Sparkle 工具直接读钥匙串会报 -25308），再用 `scripts/verify-sparkle-signature.swift` 以应用里的 `SUPublicEDKey` 验证压缩包签名，确认签名密钥与应用公钥一致，验签成功后才解压检查应用。只存在 `edSignature` 字段不能算验证通过。
 
 默认使用 `Config/Validation.xcconfig` 构建，不含任何开放平台凭据，发行版里官方网盘会显示“此网盘尚未在 Diskit 中启用”。
 
