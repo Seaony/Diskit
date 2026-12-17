@@ -1,10 +1,10 @@
 # Diskit 发行与更新
 
-> 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → `Seaony/mac-release-hub`），源码推上 `origin/master` 后执行 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=false` 触发（试跑用 `dry_run=true`），不再在主力机本地发版。
+> 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → `Seaony/mac-release-hub`），源码推上 `origin/master` 后打注释标签并推送即触发：`git tag -a v<版本号> -m "Diskit <版本号>" && git push origin v<版本号>`；试跑用 `gh workflow run release.yml --ref master -f version=<版本号>`（默认 `dry_run=true`）。不再在主力机本地发版。
 
 ## 版本和依赖
 
-唯一版本来源是 `project.yml` 的 `MARKETING_VERSION` 与 `CURRENT_PROJECT_VERSION`，当前为 0.2.0（2）。每次发行营销版本与构建号都必须递增，不在脚本中另写版本号。
+正式版本号以发版标签为准，构建号取上一版 appcast 的构建号加 1，两者只在发版构建时临时写进 `project.yml` 的 `MARKETING_VERSION` 与 `CURRENT_PROJECT_VERSION`，发完还原、不提交；仓库里的这两个值只供本地构建。每次发行营销版本与构建号都必须递增。
 
 Sparkle 固定为 2.10.1。`Dependencies/Package.resolved` 是生成工程的锁文件，`make gen` 将它复制到被忽略的工程中；ChinaWebDrive 与 DevTool 的包锁文件也保留入库。更新依赖时同步修改这些锁文件并重新验收，不能用删除锁文件绕过解析失败。
 
@@ -22,7 +22,7 @@ Sparkle 固定为 2.10.1。`Dependencies/Package.resolved` 是生成工程的锁
 
 源码按 MIT 许可证开源在 `Seaony/Diskit`，安装包和更新源也发布在这个仓库的 Releases。仓库原名 `Seaony/Diskit-Releases`，0.2.0 里写的就是这个旧地址，靠 GitHub 改名后的自动跳转继续收到更新；以后不能再新建叫 `Diskit-Releases` 的仓库，否则跳转失效。
 
-发版用所有 App 共用的脚本（全局技能 `mac-release`，用法和失败重跑说明见它的 `SKILL.md`），Diskit 的差异写在 `scripts/release-config.sh`。在干净、已推送的 master 上后台执行 `~/.agents/skills/mac-release/scripts/mac-release 0.5.0`。脚本依次：检查分支、工作区、远端同步、GitHub 登录、Sparkle 密钥、签名证书、公证凭据和版本是否已发布；构建号取上一版 appcast 的构建号加 1，和版本号一起写进 `project.yml`；运行 `make test` 与 `make release`；生成 DMG 并签名、公证、装订，再给 App 装订票据后打 ZIP 和带更新说明的签名 appcast 并验证；最后提交并推送版本号、推送标签，先建草稿 Release 上传三个文件再正式发布。任何一步失败即停止，未提交的版本号改动会还原；原样重跑会接着上次的进度，已提交的公证不会重新上传。
+发版用所有 App 共用的脚本（全局技能 `mac-release`，用法和失败重跑说明见它的 `SKILL.md`），Diskit 的差异写在 `scripts/release-config.sh`。推送 `v<版本号>` 标签后由 Mac mini Runner 执行。脚本依次：检查分支、工作区、远端同步、GitHub 登录、Sparkle 密钥、签名证书、公证凭据和版本是否已发布；构建号取上一版 appcast 的构建号加 1，和版本号一起临时写进 `project.yml`；运行 `make test` 与 `make release`；生成 DMG 并签名、公证、装订，再给 App 装订票据后打 ZIP 和带更新说明的签名 appcast 并验证；最后推送标签（手动触发时由云端打标签），先建草稿 Release 上传三个文件再正式发布。任何一步失败即停止，临时写入的版本号会还原；原样重跑会接着上次的进度，已提交的公证不会重新上传。
 
 安装包是带背景和箭头的拖拽安装窗口，用 dmgbuild 打（`uv tool install dmgbuild`），配置在 `scripts/dmg/`：`dmg-settings.py` 定窗口大小和图标位置，`render-background.swift` 画背景（`swift scripts/dmg/render-background.swift scripts/dmg 16A6FC` 生成 `background.png` 和 `background@2x.png`，主色取图标里文件夹的蓝色；改了窗口尺寸或图标位置要两边一起改再重新生成），`render-volume-icon.swift` 用 1024 图标原图生成挂载后的卷图标。只看效果不发版：在仓库根目录执行 `dmgbuild -s scripts/dmg/dmg-settings.py -D app=<Diskit.app 路径> Diskit /tmp/Diskit-preview.dmg`，再打开挂载出来的卷。不要在配置里隐藏 `.app` 扩展名，那样会往 App 包里写入额外信息，签名校验通不过。
 

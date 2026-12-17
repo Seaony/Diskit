@@ -31,6 +31,7 @@ configFiles:
   Release: ${DISKIT_BUILD_CONFIG}
 settings:
   base:
+    # 正式版本号以发版标签为准，发版时临时写入；这里的值只供本地构建
     MARKETING_VERSION: "0.4.8"
     CURRENT_PROJECT_VERSION: "13"
     SWIFT_VERSION: "6.0"

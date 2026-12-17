@@ -1,7 +1,10 @@
 name: Release
-run-name: "Release v${{ inputs.version }}${{ inputs.dry_run == true && ' (dry-run)' || '' }}"
+run-name: "Release ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}${{ inputs.dry_run == true && ' (dry-run)' || '' }}"
 
 on:
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       version:
@@ -9,10 +12,10 @@ on:
         required: true
         type: string
       dry_run:
-        description: "仅试跑（不提交、不推送、不发布）"
+        description: "仅试跑（不打标签、不发布）"
         required: false
         type: boolean
-        default: false
+        default: true
       release_note:
         description: "附在本次更新说明末尾的临时提示（可选）"
         required: false
@@ -27,17 +30,17 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
         with:
-          ref: master
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: 执行统一发版流程
         shell: bash
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           RELEASE_NOTE: ${{ inputs.release_note || '' }}
-          RELEASE_BRANCH: master
+          RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
