@@ -12,7 +12,7 @@ gen:
 
 # 开发构建由 Xcode 用付费团队自动签名：FSKit 扩展的权限必须写在团队描述文件里，事后重签会丢掉
 build: gen
-	xcodebuild -project Diskit.xcodeproj -scheme Diskit -configuration Debug -derivedDataPath build/DerivedData build -allowProvisioningUpdates -onlyUsePackageVersionsFromResolvedFile
+	xcodebuild -project Diskit.xcodeproj -scheme Diskit -configuration Debug -derivedDataPath build/DerivedData build -allowProvisioningUpdates -allowProvisioningDeviceRegistration -onlyUsePackageVersionsFromResolvedFile
 	codesign --verify --deep --strict --verbose=1 build/DerivedData/Build/Products/Debug/Diskit.app
 
 # 正式包用 Developer ID 签名：FSKit 扩展和共享钥匙串的权限靠 Config/Profiles 里的描述文件授权
